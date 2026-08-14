@@ -1,0 +1,8 @@
+# 编译产物（Windows/Linux）
+*.exe
+*.o
+*.out
+a.out
+
+# Claude Code 本地状态（含机器相关的权限配置，勿提交）
+.claude/settings.local.json
