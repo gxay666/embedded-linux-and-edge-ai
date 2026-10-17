@@ -7,6 +7,7 @@
 #   make example3       # 示例 3：模拟 MQTT 消息回调（user_data 上下文）
 #   make example4       # 示例 4：不透明指针（sensor 多文件示例）
 #   make example5       # 示例 5：模块化 + static/extern（logger 多文件示例）
+#   make example6       # 示例 6：不透明指针"强制走接口"对比实验（公开 vs 不透明）
 #   make practice1      # 实践 1：事件分发器（注册 + 触发）
 #   make practice2      # 实践 2：BQ769 驱动不透明指针改造版
 #   make practice3      # 实践 3：static 限制模块内部函数
@@ -46,6 +47,12 @@ example5: example5_module_logger/main.c example5_module_logger/logger.c
 	-./example5_module_logger/main
 	-rm -f example5_module_logger/main example5_module_logger/main.exe
 
+# 对比实验：公开结构体 vs 不透明指针，同一组"恶意操作"看谁能拦住
+example6: example6_opaque_enforce/main.c example6_opaque_enforce/alarm_open.c example6_opaque_enforce/alarm_opaque.c
+	-$(CC) $(CFLAGS) $^ -o example6_opaque_enforce/main
+	-./example6_opaque_enforce/main
+	-rm -f example6_opaque_enforce/main example6_opaque_enforce/main.exe
+
 # ---------- 实践 ----------
 practice1: practice1_event_dispatcher.c
 	-$(CC) $(CFLAGS) $^ -o $@
@@ -71,18 +78,19 @@ practice3_break:
 	-rm -f practice3_static_module/main_break practice3_static_module/main_break.exe
 
 # ---------- 汇总 ----------
-all: example1 example2 example3 example4 example5 practice1 practice2 practice3
+all: example1 example2 example3 example4 example5 example6 practice1 practice2 practice3
 
 clean:
 	-rm -f example1 example1.exe example2 example2.exe example3 example3.exe
 	-rm -f practice1 practice1.exe
 	-rm -f example4_opaque_sensor/main example4_opaque_sensor/main.exe
 	-rm -f example5_module_logger/main example5_module_logger/main.exe
+	-rm -f example6_opaque_enforce/main example6_opaque_enforce/main.exe
 	-rm -f practice2_bq769_opaque/main practice2_bq769_opaque/main.exe
 	-rm -f practice3_static_module/main practice3_static_module/main.exe
 	-rm -f practice3_static_module/main_break practice3_static_module/main_break.exe
 
-.PHONY: all clean example1 example2 example3 example4 example5 practice1 practice2 practice3 practice3_break
+.PHONY: all clean example1 example2 example3 example4 example5 example6 practice1 practice2 practice3 practice3_break
 
 # 多文件编译小结（Week 3 会逐行拆解 Makefile）：
 #   $^ = 所有依赖（这里 = main.c + 模块.c）

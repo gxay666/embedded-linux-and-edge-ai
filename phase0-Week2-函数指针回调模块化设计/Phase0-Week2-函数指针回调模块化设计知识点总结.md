@@ -16,6 +16,7 @@
 | example3_callback_mqtt.c | 示例 3：模拟 MQTT 消息回调（带 user_data） |
 | example4_opaque_sensor/ | 示例 4：不透明指针（多文件） |
 | example5_module_logger/ | 示例 5：模块化 + static/extern（多文件） |
+| example6_opaque_enforce/ | 示例 6：不透明指针"强制走接口"对比实验（公开 vs 不透明） |
 | practice1_event_dispatcher.c | 实践 1：事件分发器（注册 + 触发） |
 | practice2_bq769_opaque/ | 实践 2：BQ769 驱动不透明指针改造版 |
 | practice3_static_module/ | 实践 3：static 限制模块内部函数 |
@@ -330,6 +331,22 @@ struct BQ769_t {
 
 1. 外部不知道大小 → 不能在栈上创建（`BQ769_t bq;` 编不过），必须 `Create/Destroy`（堆分配）
 2. 访问成员必须过函数 → 多一次函数调用（现代编译器大多能内联，开销可忽略）
+
+### 对比实验：强制走接口（example6_opaque_enforce/）
+
+同一个"温度告警模块"写两个版本，用同一组"恶意操作"对比：
+
+| 恶意操作 | 公开结构体版 | 不透明指针版 |
+|---------|-------------|-------------|
+| `ta->alarm_count = 999;`（伪造告警次数） | ✅ 编译通过，得逞 | ✗ 编译报错 invalid use of incomplete type |
+| `ta->threshold = -1000;`（让任何温度都告警） | ✅ 编译通过，得逞 | ✗ 同上 |
+| 绕过接口后数据一致性 | count 和 max_temp 立刻不一致 | 破坏不了，永远一致 |
+
+```bash
+make example6    # 跑一遍看两幕对比
+```
+
+结论：公开结构体里，接口里的校验和一致性维护是"防君子不防小人"；不透明指针把"只能走接口"变成了**编译期强制**——想违规的代码根本编不过。
 
 ### 身边的例子
 
