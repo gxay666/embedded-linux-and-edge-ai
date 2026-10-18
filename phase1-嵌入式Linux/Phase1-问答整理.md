@@ -1465,3 +1465,153 @@ free(num);                // 释放装箱内存
 ```
 
 **延伸**：类型解读顺序口诀——从内向外：`*(int *)data` 读作"先把 data 当作 int\*（看括号内），再取它指向的值（看外层 \*）"。void\* 只做"搬运工"，类型信息在装箱（写）与拆箱（读）两端各显式转换一次，这是 C 里传递异构数据的通用手法。
+
+## 二十三、socket API 速查文件：手抄结构体与系统头冲突
+
+### Q55 [socket_test/API.c](socket_test/API.c) 报了一堆错（struct sockaddr 重定义、in_port_t 未知、accept/connect 类型冲突），怎么修？
+
+**一句话本质：这是"只供阅读的 API 速查笔记"与"系统头文件"撞车——手抄的 `struct sockaddr`、`struct sockaddr_in`、`struct in_addr`、`socklen_t` 系统头里早已定义（重复定义必报错），后两个还依赖未包含的 `<netinet/in.h>`/`<stdint.h>`；accept/connect 的"类型冲突"是 struct sockaddr 重定义连带产生的假象。用 `#if 0 ... #endif` 把重复定义圈起来（保留阅读、不参与编译）即可，`gcc -Wall -Wextra -c` 实测通过且无警告**。
+
+**报错逐条对照**：
+
+| 报错 | 根因 |
+|---|---|
+| `redefinition of 'struct sockaddr'` | `<sys/socket.h>` 经 `bits/socket.h:180` 已定义该结构，文件第 111 行又抄了一遍 |
+| `unknown type name 'in_port_t'`、`field 'sin_addr' has incomplete type`、`unknown type name 'uint32_t'` | 手抄的 `sockaddr_in`/`in_addr` 依赖 `<netinet/in.h>`、`<stdint.h>`，文件没 include；且 C 要求**结构体成员类型必须完整**，`in_addr` 在定义前使用 → incomplete type |
+| `expected ';' before 'unsigned'`、`'__socklen_t' redeclared as different kind of symbol` | 第 153 行的 `__STD_TYPE`/`__U32_TYPE` 是 glibc 内部宏：`__STD_TYPE` 在 `bits/types.h:226` 已被 `#undef`，而本文件第 155-156 行才 `#define`——**预处理器只认出现在使用之前的宏**，所以它被当成未知标识符；`__socklen_t` 也已由系统 typedef 过 |
+| `conflicting types for 'accept' / 'connect'` | 由 `struct sockaddr` 重定义连带引发（同文件靠前的 `bind` 声明在重定义之前，所以没报）。实测：只 include 系统头、单独手抄这些函数原型**完全合法**，没有冲突 |
+
+**修复方式**（速查文件定位：注释照常看，违规定义不编译）：
+
+```c
+#if 0  /* 仅供阅读：系统头文件已定义，重复定义会报错 */
+struct sockaddr { ... };
+#endif
+```
+
+- `struct sockaddr` 单独包一段；
+- `struct sockaddr_in` → `struct in_addr` → `socklen_t` typedef 整段包一段；
+- 顺手删掉注释里嵌套的 `/*`（`/* 互联网地址*/` 在外层注释内部会触发 `-Wcomment`）。
+
+**验证**：`gcc -Wall -Wextra -c API.c` → 编译通过，0 错误 0 警告。
+
+**延伸**：
+
+- C 允许**完全一致**的函数原型重复声明（所以 include 系统头后再手抄 `int bind(...)` 不冲突，见 Q52 的 API_2.c 写法）；但**结构体 tag 一律不能重复定义**，typedef 重定义到同一类型也仅在 C11 起才允许——所以头文件只能"借用"、不能"重抄"。
+- glibc 的 `__STD_TYPE` 是 `bits/types.h` 内部临时宏，文件末尾就 `#undef`，属于实现细节，用户代码永远不要引用。
+- 速查笔记与可编译例程要分开对待：若文件真要参与编译，正确姿势是**删掉手抄的结构体/typedef，只保留函数原型 + man 风格注释**；用 `#if 0` 则是"要阅读但不想维护"时的折中。
+
+## 二十四、多行宏的续行符
+
+### Q56 [socket_test/single_conn_server.c](socket_test/single_conn_server.c) 的 `handle_error` 宏报 `data definition has no type`、`conflicting types for 'perror'`、`expected declaration at end of input`，怎么回事？
+
+**一句话本质：多行宏靠行尾反斜杠 `\` 续行，宏体中间的空行没有 `\`，预处理到空行处就认为宏定义结束了——`#define` 实际只包含到 `{` 那一行，后面的 `perror(cmd);`、`return -1;`、`}` 掉到文件作用域，变成普通代码，才引发"无类型的数据定义 / 与 `perror` 原型冲突 / 函数体外 `return` / 文件末尾括号不匹配"这一串连锁报错**。
+
+**错误写法**（空行截断，`cat -A` 可看到行尾没有 `\`）：
+
+```c
+#define handle_error(cmd, result)   \
+    if (result < 0)                 \
+    {                               \
+
+        perror(cmd);                \
+
+        return -1;                  \
+    }
+```
+
+**正确写法**（宏体内每行都要以 `\` 结尾，空行也不例外）：
+
+```c
+#define handle_error(cmd, result)   \
+    if (result < 0)                 \
+    {                               \
+        perror(cmd);                \
+        return -1;                  \
+    }
+```
+
+**验证**：`gcc -Wall -Wextra -pthread single_conn_server.c -o single_conn_server` → 编译链接通过；仅剩 `main` 的 `argc`/`argv` 未使用警告（`-Wextra` 才有，不影响运行，可改 `int main(void)` 消除）。
+
+**延伸**：
+
+| 要点 | 说明 |
+|---|---|
+| 续行规则 | `\` 必须是该行**最后一个字符**（后面连空格都不行），反斜杠+换行在预处理阶段被删除，逻辑上仍是同一行 |
+| 空行/注释行 | 只要还在宏体内，就必须带 `\`；**不要**在带 `\` 的行尾写 `//` 注释（行拼接先于注释删除，会把下一行吞进注释） |
+| 排错方法 | `gcc -E xxx.c` 看预处理展开；或 `cat -A` 检查行尾是否真有 `\`（VS Code 里肉眼很难看出行尾空格） |
+| 宏写法建议 | 多语句宏用 `do { ... } while (0)` 包裹，避免 `if (...) handle_error(...); else ...` 时的悬挂 `else` 问题 |
+
+### Q57 [socket_test/single_conn_client.c](socket_test/single_conn_client.c) 同样用 `handle_error`，为什么报 `expected identifier or '(' before '{'`，还有空 `if` 体警告？
+
+**一句话本质：与 Q56 同一根因，只是断得更早——`#define handle_error(cmd, result) \` 下一行 `if (result < 0)` 之后就是空行，宏体只有这个 `if`。调用点展开成 `if (sockfd < 0);`（空语句，触发 `suggest braces around empty body` 警告），而原本该属于宏的 `{ perror...; return -1; }` 独立掉在文件作用域，`{` 不是合法声明开头 → 报错**。
+
+**错误行现状**：
+
+```c
+#define handle_error(cmd, result) \
+    if (result < 0)          // ← 宏到这里就结束了（下一行是空行）
+
+{                            // ← 期望函数/声明，实际是孤立的 {，报错
+
+    perror(cmd);
+    return -1;
+}
+```
+
+**修复**：把 `{ ... }` 应并入宏体，每行行尾补 `\`：
+
+```c
+#define handle_error(cmd, result) \
+    if (result < 0)               \
+    {                             \
+        perror(cmd);              \
+        return -1;                \
+    }
+```
+
+同文件还把 `while (count = recv(...))` 补成 `while ((count = recv(...)))`，消除 `-Wparentheses` 警告（赋值作条件时用双层括号表明是有意为之）。
+
+**验证**：`gcc -Wall -Wextra -pthread single_conn_client.c` → 通过，仅剩 `argc`/`argv` 未使用警告。
+
+**延伸**：快速定位这类宏问题的信号——
+- 调用处报 `-Wempty-body`（空 if 体）而源码里明明有语句 → 宏体没覆盖到那些语句；
+- 宏调用展开后多出一个孤立 `;` → 宏自身末尾带了分号或提前结束；
+- `gcc -E xxx.c | grep -A3 handle_error`（或直接看展开）是最快的验证手段，比盯着反斜杠猜可靠。
+
+## 二十五、socket 地址与字节序转换（inet_* / htons）
+
+### Q58 [大小端/](socket_test/大小端/) 下两个例程分别演示什么？`inet_*` 系列函数怎么选？
+
+**一句话本质：`num_endianess_convert.c` 演示 16 位整数的主机序 ↔ 网络序转换（`htons`/`ntohs`）；`inet_endian_convert.c` 演示 IPv4 地址在"点分十进制字符串" ↔ "32 位网络序二进制"之间转换（`inet_addr`/`inet_aton`/`inet_pton`/`inet_ntoa`），以及网络号/主机号的拆分与拼接（`inet_lnaof`/`inet_netof`/`inet_makeaddr`）**。两个文件都已补上 Doxygen `@file` + `@brief` 文件头（含运行方式与预期输出）。
+
+**地址转换函数对照**：
+
+| 函数 | 方向 | 原型要点 | 说明 |
+|---|---|---|---|
+| `inet_addr` | 字符串 → 二进制 | `const char *` → `in_addr_t` | 失败返回 -1，与合法地址 255.255.255.255 冲突，**不推荐** |
+| `inet_aton` | 字符串 → 二进制 | `const char *, struct in_addr *` | 返回 0 失败、非 0 成功 |
+| `inet_pton` | 字符串 → 二进制 | `AF_INET, src, void *dst` | **推荐**：返回 1 成功 / 0 格式错 / -1 地址族错，支持 IPv4 与 IPv6 |
+| `inet_ntoa` | 二进制 → 字符串 | `struct in_addr` → `char *` | 返回**静态缓冲区**，不可重入、非线程安全；多线程用 `inet_ntop` |
+| `inet_lnaof` | 拆主机号 | `struct in_addr` → `in_addr_t` | 返回值是**主机字节序**；192.168.6.101 → 0x65 |
+| `inet_netof` | 拆网络号 | `struct in_addr` → `in_addr_t` | 返回值是**主机字节序**；→ 0xC0A806 |
+| `inet_makeaddr` | 拼地址 | `net, host` → `struct in_addr` | 结果网络字节序；(0xC0A806, 102) → 192.168.6.102 |
+
+**字节序对照（x86 小端，`192.168.6.101`）**：
+
+| 视角 | 值 |
+|---|---|
+| 点分十进制 | `192.168.6.101` |
+| 各字节 | `C0 A8 06 65`（网络序，高字节在前） |
+| `%X` 按小端整数打印 | `0x6506A8C0` |
+| `htons(0x001F)` | 内存字节 `1F 00` → 网络序 `00 1F` → 按小端打印 `0x1F00` |
+
+**关键概念**：字节序转换**只改字节排列，不改数值语义**；`htons`/`ntohs` 在实现上是同一个交换操作，大端机上退化为空操作。端口是 16 位用 `htons`/`ntohs`；32 位 IP/整数用 `htonl`/`ntohl`。
+
+**验证**：`make inet_endian_convert`、`make num_endianess_convert` 均编译、运行、清理通过，输出与文件头 `@brief` 中的预期一致。
+
+**延伸（踩坑）**：
+
+- 本目录 makefile 第一条规则的命令缩进用的是**空格**，`make` 报 `missing separator`；recipe 行必须以 **TAB** 开头（第二条规则本来就是 Tab，可对照）。已修复。
+- `inet_ntoa` 的静态缓冲区问题：连续两次调用会互相覆盖，多线程会数据竞争 → 用 `inet_ntop(AF_INET, &addr, buf, sizeof buf)`。
+- 现代代码统一用 `inet_pton`/`inet_ntop`，一套接口同时覆盖 IPv4/IPv6；`inet_addr`/`inet_aton`/`inet_ntoa` 只适合读老代码。
