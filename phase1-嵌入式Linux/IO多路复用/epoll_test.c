@@ -1,3 +1,27 @@
+/**
+* @file epoll_test.c
+* @brief 演示 epoll 多路复用 + 边缘触发（ET）的 TCP echo 服务端：创建
+*        SOCK_STREAM 套接字并 bind 到 0.0.0.0:6666，用 epoll_create1 创建
+*        epoll 实例，把监听套接字以 EPOLLIN 注册；收到新连接后 accept，
+*        将客户端套接字设为非阻塞并以 EPOLLIN | EPOLLET 注册；客户端可读时
+*        循环 recv 直到 EAGAIN（ET 模式必须一次读空），回送 "reveived~\n"；
+*        对端关闭时从 epoll 中移除并 close。
+*
+* 编译运行：
+*   gcc -Wall -o epoll_test epoll_test.c
+*   ./epoll_test
+*   另开终端测试：nc 127.0.0.1 6666
+*
+* 预期输出：
+*   与客户端from 127.0.0.1 at PORT <客户端端口> 文件描述符<fd> 建立连接
+*   reveive message from client_fd: <fd>: <客户端消息>
+*   来自客户端client_fd: <fd> 当前批次的数据已读取完毕，继续监听文件描述符集
+*   客户端client_fd: <fd> 请求关闭连接......
+*
+* @note 监听套接字用默认的水平触发（LT），客户端套接字用 EPOLLET；ET 必须
+*       配合非阻塞 fd 和「循环读到 EAGAIN」，否则可能漏读事件或阻塞整个
+*       事件循环。
+*/
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
