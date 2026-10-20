@@ -1,0 +1,12 @@
+[Unit]
+Description=TCP Echo Server (daemon 例程)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/tcp-echo/tcp_server
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

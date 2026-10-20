@@ -1615,3 +1615,85 @@ struct sockaddr { ... };
 - 本目录 makefile 第一条规则的命令缩进用的是**空格**，`make` 报 `missing separator`；recipe 行必须以 **TAB** 开头（第二条规则本来就是 Tab，可对照）。已修复。
 - `inet_ntoa` 的静态缓冲区问题：连续两次调用会互相覆盖，多线程会数据竞争 → 用 `inet_ntop(AF_INET, &addr, buf, sizeof buf)`。
 - 现代代码统一用 `inet_pton`/`inet_ntop`，一套接口同时覆盖 IPv4/IPv6；`inet_addr`/`inet_aton`/`inet_ntoa` 只适合读老代码。
+
+## 二十六、daemon 与 systemd 托管
+
+### Q59 [daemon/](daemon/) 的 tcp_server 例程怎么用 systemd 验证？
+
+**一句话本质：`tcp_server.c` 自己不 fork/setsid，只做“前台运行 + 处理 SIGTERM 优雅退出”，守护化交给 systemd（`Type=simple`）；验证链路是 `make → 安装 → 拷 unit → daemon-reload → start → status/ss/nc/journalctl → stop`**。
+
+**相关文件**：
+
+| 文件 | 作用 |
+|---|---|
+| [daemon/tcp_server.c](daemon/tcp_server.c) | TCP echo 服务，监听 `0.0.0.0:6666`；SIGTERM/SIGINT 置 `g_stop` 后退出 |
+| [daemon/makefile](daemon/makefile) | `tcp_server` 编译、`tcp_server_install` 安装、`tcp_server_clean` 清理 |
+| [daemon/tcp_server.service](daemon/tcp_server.service) | systemd unit：`Type=simple`、`Restart=on-failure` |
+
+**unit 三段的作用**：
+
+| 段 | 关键项 | 说明 |
+|---|---|---|
+| `[Unit]` | `After=network.target` | 只保证启动顺序在网络之后，不代表网卡已配好 IP |
+| `[Service]` | `Type=simple` | 进程不 fork、一直占前台，systemd 启动后立刻判定成功，所以程序里**不需要** `daemon()`/`setsid()` |
+| | `ExecStart=` | 必须写**绝对路径**（这里是 `/opt/tcp-echo/tcp_server`） |
+| | `Restart=on-failure` + `RestartSec=2` | 非 0 退出或被信号杀死后 2 秒重启；`systemctl stop`（SIGTERM，退出码 0）不会触发重启 |
+| `[Install]` | `WantedBy=multi-user.target` | 仅 `systemctl enable` 时使用，决定开机自启挂到哪个 target |
+
+**验证步骤**：
+
+```bash
+cd phase1-嵌入式Linux/daemon
+make                              # 编译出 tcp_server
+sudo make tcp_server_install      # 安装到 /opt/tcp-echo/
+sudo cp tcp_server.service /etc/systemd/system/
+sudo systemctl daemon-reload      # 新增/修改 unit 后必须执行
+sudo systemctl start tcp_server
+```
+
+**逐项检查**：
+
+| 检查项 | 命令 | 预期 |
+|---|---|---|
+| 服务状态 | `systemctl status tcp_server` | `active (running)` |
+| 监听端口 | `ss -ltnp \| grep 6666` | `0.0.0.0:6666`，进程为 `tcp_server` |
+| echo 功能 | `printf 'hello\n' \| nc -q1 127.0.0.1 6666` | 回显 `hello` |
+| 日志 | `sudo journalctl -u tcp_server -f` | 出现 `listening on 0.0.0.0:6666` |
+| 优雅退出 | `sudo systemctl stop tcp_server` | 日志出现 `graceful shutdown`，状态 `inactive (dead)`，退出码 0 |
+| 崩溃重启 | 服务运行中执行 `sudo systemctl kill -s KILL tcp_server`，等 2 秒 | `status` 里服务重新 running，`Main PID` 变化，restart 计数 +1 |
+
+**踩坑**：
+
+- 端口 6666 被占：`bind` 失败 → 程序 `return 1` → `Restart=on-failure` 反复重启；先 `ss -ltnp | grep 6666` 找占用进程。
+- 报 `Unit tcp_server.service not found`：unit 没拷进 `/etc/systemd/system/`，或拷完没执行 `daemon-reload`。
+- `enable` 和 `start` 是两件事：`enable` 只创建开机自启软链接，不会立即启动服务。
+- 停服务用 `systemctl stop` 演示信号语义；`pkill -9` 会跳过 SIGTERM 处理，看不到 `graceful shutdown`。
+
+**延伸**：`Type=simple` vs `Type=forking`——传统守护进程自己 `fork + setsid + 重定向标准流`，父进程退出，unit 里要用 `Type=forking`（可配 `PIDFile=`）；现代做法是程序保持前台，用 `Type=simple` 交给 systemd 统一管日志、重启和开机自启，这正是本程序不调用 `daemon(3)` 的原因。
+
+### Q60 使用 systemd 实现守护进程的完整步骤是什么？
+
+**问题**：不想在程序里手写 `daemon()`/`setsid()`，如何用 systemd 把一个前台程序变成守护进程（后台常驻、崩溃重启、开机自启、日志收集）？
+
+**解答**：核心思路是「程序只负责前台运行 + 处理 SIGTERM，其余交给 systemd」。完整步骤已整理到 [daemon/steps.txt](daemon/steps.txt)，速览如下：
+
+| 步骤 | 操作 | 命令/要点 |
+|---|---|---|
+| 1. 改程序 | 去掉 `daemon()`/`setsid()`/二次 fork；处理 `SIGTERM` 置 `g_stop` 后优雅退出；失败返回非 0 | 日志写 stderr，systemd 自动收进 journal |
+| 2. 写 unit | 新建 `<服务名>.service`，三段式 | `Type=simple` + `ExecStart=` 绝对路径 + `Restart=on-failure` + `RestartSec=2` + `WantedBy=multi-user.target` |
+| 3. 装程序 | 安装可执行文件到 `ExecStart` 指定路径 | `sudo make tcp_server_install` → `/opt/tcp-echo/` |
+| 4. 装 unit | 文件名决定 unit 名 | `sudo install -m 644 tcp_server.service /etc/systemd/system/tcp-echo.service` |
+| 5. 重载 | 新增/修改 unit 后必须执行 | `sudo systemctl daemon-reload` |
+| 6. 启动+自启 | 一条命令同时完成 | `sudo systemctl enable --now tcp-echo` |
+| 7. 验证 | 状态/日志/功能/崩溃重启/开机自启 | `systemctl status`、`journalctl -u tcp-echo -f`、`nc 127.0.0.1 6666`、`systemctl kill -s SIGKILL`、`reboot` |
+| 8. 日常管理 | start/stop/restart/disable/is-enabled/mask | 改 unit 后固定流程：`daemon-reload` + `restart` |
+
+**关键概念**：
+
+- `enable` 与 `start` 是两件事：`enable` 只创建开机自启软链接，`enable --now` = enable + start。
+- `systemctl stop` 默认发 **SIGTERM**，程序处理后可秒退；没处理则等 `TimeoutStopSec`（默认 90s）后发 SIGKILL。
+- `Restart=on-failure`：非 0 退出或被信号杀死才重启；正常 `stop`（退出码 0）不会触发重启。要无条件保活用 `Restart=always`。
+- `ExitCode 203/EXEC` = `ExecStart` 路径错或无可执行权限；unit 不生效 = 忘了 `daemon-reload`。
+- 嵌入式裁剪系统若没有 systemd（BusyBox init），改用 `/etc/init.d/Sxx` 脚本 + `/etc/inittab`，或 supervisord 等方案。
+
+**延伸**：Q59 的验证流程对应本步骤的 3–7 步；steps.txt 还补充了日志过滤（`--since today`、`-b`）、`systemctl cat/show`、`mask/unmask`、端口冲突与相对路径等踩坑。

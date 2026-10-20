@@ -4,6 +4,17 @@
 *.out
 a.out
 
+# 例程编译产物（无扩展名的可执行文件）
+phase1-嵌入式Linux/daemon/tcp_server
+phase1-嵌入式Linux/socket_test/Unix_Domain_Socket_IPC/socket_ipc_test
+phase1-嵌入式Linux/socket_test/单TCP/single_conn_client
+phase1-嵌入式Linux/socket_test/单TCP/single_conn_server
+phase1-嵌入式Linux/socket_test/多TCP/multi_conn_processes_client
+phase1-嵌入式Linux/socket_test/多TCP/multi_conn_processes_server
+
+# 例程运行产生的测试文件
+phase1-嵌入式Linux/socket_test/缓冲区/test.txt
+
 # Claude Code 本地状态（含机器相关的权限配置，勿提交）
 .claude/settings.local.json
 

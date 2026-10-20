@@ -1,0 +1,168 @@
+使用 systemd 实现守护进程的步骤
+=====================================
+以本目录的 TCP Echo 服务为例：tcp_server.c 保持前台运行，
+守护化（脱离终端、日志收集、崩溃重启、开机自启）全部交给 systemd。
+
+
+一、程序侧要做的事（只有两条）
+-------------------------------------
+1. 不要自己调用 daemon() / setsid() / fork 两次，不要关闭 stdin/stdout/stderr。
+   前台运行、把日志写到 stderr，systemd 会自动收进 journal。
+   对应本目录：tcp_server.c 的 main() 里没有任何守护化调用。
+
+2. 处理 SIGTERM（systemctl stop 默认发的信号），做优雅退出。
+   在信号处理函数里置标志位，主循环检测到后关闭监听套接字再 return 0：
+       static volatile sig_atomic_t g_stop = 0;
+       static void on_term(int sig) { (void)sig; g_stop = 1; }
+       sigaction(SIGTERM, &sa, NULL);
+       sigaction(SIGINT,  &sa, NULL);
+   另外建议 signal(SIGPIPE, SIG_IGN)，防止写已关闭连接时进程被杀。
+   退出码要正确：启动失败（如 bind 失败）返回非 0，systemd 才会按
+   Restart=on-failure 重新拉起。
+
+
+二、编写 unit 文件
+-------------------------------------
+在程序目录新建 tcp_server.service（本目录已有该文件）：
+
+    [Unit]
+    Description=TCP Echo Server (daemon 例程)
+    After=network.target
+
+    [Service]
+    Type=simple
+    ExecStart=/opt/tcp-echo/tcp_server
+    Restart=on-failure
+    RestartSec=2
+
+    [Install]
+    WantedBy=multi-user.target
+
+关键字段说明：
+
+    Type=simple        启动 ExecStart 后立即认为服务已启动（适合前台程序）
+    ExecStart=         必须是绝对路径，且要和实际安装位置一致
+    Restart=on-failure 异常退出（非 0、被信号杀）时自动重启；
+                       需要一直保活可改成 Restart=always
+    RestartSec=2       重启前等待 2 秒，避免疯狂重启
+    WantedBy=         enable 时创建 /etc/systemd/system/multi-user.target.wants/
+                       下的软链接，实现开机自启
+    User=/Group=      （可选）指定运行用户，root 服务建议降权
+    WorkingDirectory= （可选）设置进程工作目录
+    StandardOutput=journal / StandardError=journal 为默认值，无需写
+
+
+三、安装程序与 unit 文件
+-------------------------------------
+1. 编译并安装可执行文件到 ExecStart 指定的路径：
+
+       make tcp_server
+       sudo make tcp_server_install
+       # 等价于 install -d /opt/tcp-echo && install -m 755 tcp_server /opt/tcp-echo/
+
+2. 安装 unit 文件（文件名决定 unit 名，这里装成 tcp-echo.service）：
+
+       sudo install -m 644 tcp_server.service /etc/systemd/system/tcp-echo.service
+
+3. 让 systemd 重新扫描 unit 文件（新增或修改 unit 后必须执行）：
+
+       sudo systemctl daemon-reload
+
+
+四、启动、开机自启与查看状态
+-------------------------------------
+1. 启动并设置开机自启（一条命令搞定）：
+
+       sudo systemctl enable --now tcp-echo
+
+   分开写就是：
+       sudo systemctl enable tcp-echo
+       sudo systemctl start  tcp-echo
+
+2. 查看状态（应为 active (running)，并显示主进程 PID）：
+
+       systemctl status tcp-echo
+
+3. 实时看日志（程序里 fprintf(stderr, ...) 的输出都会在这里）：
+
+       journalctl -u tcp-echo -f
+
+   其他常用日志命令：
+       journalctl -u tcp-echo -n 50        # 最近 50 行
+       journalctl -u tcp-echo --since today
+       journalctl -u tcp-echo -b            # 本次开机以来的日志
+
+4. 功能测试（另开终端）：
+
+       printf 'hello\n' | nc -q1 127.0.0.1 6666
+
+   应收到原样回显的 hello。
+
+
+五、验证守护化效果
+-------------------------------------
+1. 验证服务脱离终端：关闭当前终端 / 退出 SSH，服务仍在运行：
+
+       systemctl status tcp-echo
+
+2. 验证崩溃自动重启（强制杀进程，观察 PID 变化）：
+
+       sudo systemctl kill -s SIGKILL tcp-echo
+       sleep 4
+       systemctl status tcp-echo          # 应已自动拉起，Main PID 变了
+
+3. 验证优雅停止（程序应打印 graceful shutdown）：
+
+       sudo systemctl stop tcp-echo
+       journalctl -u tcp-echo -n 10       # 能看到 graceful shutdown
+
+4. 验证开机自启：
+
+       sudo reboot
+       # 重启后
+       systemctl status tcp-echo          # 应为 active (running)
+       systemctl is-enabled tcp-echo      # 输出 enabled
+
+
+六、日常管理命令
+-------------------------------------
+    sudo systemctl start   tcp-echo     # 启动
+    sudo systemctl stop    tcp-echo     # 停止（发 SIGTERM，超时后 SIGKILL）
+    sudo systemctl restart tcp-echo     # 重启
+    sudo systemctl disable tcp-echo     # 取消开机自启（不停止当前进程）
+    sudo systemctl enable  tcp-echo     # 设置开机自启
+    systemctl is-active  tcp-echo       # active / inactive
+    systemctl is-enabled tcp-echo       # enabled / disabled
+    sudo systemctl mask    tcp-echo     # 彻底禁止启动（软链到 /dev/null）
+    sudo systemctl unmask  tcp-echo
+    systemctl cat tcp-echo              # 查看实际生效的 unit 内容
+    systemctl show tcp-echo             # 查看全部运行属性
+
+修改 unit 文件后的固定流程：
+    sudo systemctl daemon-reload
+    sudo systemctl restart tcp-echo
+
+
+七、常见问题与注意事项
+-------------------------------------
+1. 修改 unit 不生效：忘记 systemctl daemon-reload。
+2. 启动报 203/EXEC：ExecStart 路径不对或文件没有可执行权限。
+3. 启动报 200/CHDIR 或提示找不到配置文件：相对路径问题，
+   用 WorkingDirectory= 或全部改绝对路径。
+4. 服务反复重启：Restart=on-failure 生效但程序自身启动失败，
+   先 journalctl -u tcp-echo -n 50 看原因。
+5. 停止很慢：程序没处理 SIGTERM，systemd 会等 TimeoutStopSec
+   （默认 90s）后发 SIGKILL；处理好 SIGTERM 即可秒退。
+6. 自己又调用了 daemon()：Type=simple 下 systemd 会认为主进程已退出，
+   服务显示 failed/inactive，守护化工作应完全交给 systemd。
+7. 端口冲突：bind 失败返回非 0，服务会进入自动重启循环，
+   注意 Errno 98 (Address already in use)；SO_REUSEADDR 只解决 TIME_WAIT。
+8. 嵌入式裁剪系统若没有 systemd（BusyBox init）：
+   改用 /etc/init.d/Sxx 脚本 + /etc/inittab，或 supervisord 等方案；
+   systemd 方案适合完整发行版。
+
+
+八、一句话总结
+-------------------------------------
+程序只负责"前台好好跑 + 收到 SIGTERM 优雅退出"，其余
+后台化、日志、重启、开机自启全部由 systemd unit 配置完成。
